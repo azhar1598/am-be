@@ -36,6 +36,10 @@ import {
 } from "../lib/clipTemplate.js";
 import { getClipSpeechCuesForSpan } from "../lib/clipCaptions.js";
 import { resolveNaturalClipSpan } from "../lib/momentClipSpan.js";
+import { DISCOVER_PODCASTERS } from "../lib/discoverPodcasters.js";
+import { discoverPopularPodcasts } from "../lib/youtubeDiscover.js";
+import { runEpisodeAnalysis } from "../lib/runEpisodeAnalysis.js";
+import { normalizeYouTubeVideoId } from "../lib/youtube.js";
 import { getOrRenderMomentClip } from "../lib/clipRenderCache.js";
 import type { CachedRenderedClip } from "../lib/clipRenderCache.js";
 import {
@@ -172,6 +176,73 @@ router.get("/episodes", async (req, res) => {
   const limit = Number(req.query.limit) || 100;
   const episodes = await listAdminEpisodes(limit);
   return res.json({ episodes });
+});
+
+router.get("/discover/podcasters", (_req, res) => {
+  return res.json({ podcasters: DISCOVER_PODCASTERS });
+});
+
+router.get("/discover/podcasts", async (req, res) => {
+  const query =
+    typeof req.query.q === "string" ? req.query.q : undefined;
+  const podcasterId =
+    typeof req.query.podcaster === "string" ? req.query.podcaster : undefined;
+  const days = Number(req.query.days) || 30;
+  const limit = Number(req.query.limit) || 18;
+  if (!podcasterId?.trim()) {
+    return res.status(400).json({
+      message: "Choose a podcaster (podcaster query param), then search.",
+    });
+  }
+  try {
+    const result = await discoverPopularPodcasts({
+      podcasterId,
+      query,
+      days,
+      limit,
+    });
+    return res.json(result);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Discover search failed.";
+    return res.status(502).json({ message });
+  }
+});
+
+const adminAnalyzeSchema = z.object({
+  youtubeUrl: z.string().trim().min(1).max(500),
+});
+
+router.post("/analyze", async (req, res) => {
+  const parsed = adminAnalyzeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Paste a valid YouTube URL." });
+  }
+  const videoId = normalizeYouTubeVideoId(parsed.data.youtubeUrl);
+  if (!videoId) {
+    return res
+      .status(400)
+      .json({ message: "That does not look like a supported YouTube URL." });
+  }
+  const result = await runEpisodeAnalysis(videoId, { skipRateLimit: true });
+  if (!result.ok) {
+    const status =
+      result.code === "KEY_REQUIRED"
+        ? 402
+        : result.code === "GEMINI_QUOTA"
+          ? 429
+          : 502;
+    return res.status(status).json({
+      code: result.code,
+      message: result.message,
+    });
+  }
+  return res.json({
+    ok: true,
+    cached: result.cached,
+    slug: result.slug,
+    episodeUrl: result.episodeUrl,
+  });
 });
 
 router.get("/posts", async (req, res) => {

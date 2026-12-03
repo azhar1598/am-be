@@ -9,19 +9,10 @@ import {
   incrementEpisodeChecks,
   releaseSponsoredAnalysis,
   reserveSponsoredAnalysis,
-  saveEpisode,
 } from "../lib/db.js";
-import { enrichEpisodeAnalysis } from "../lib/enrichAnalysis.js";
-import { attachTranscriptMoments } from "../lib/transcriptMoments.js";
-import {
-  analyzeYouTubeWithGemini,
-  isQuotaError,
-} from "../lib/geminiAnalysis.js";
-import {
-  episodeSlug,
-  fetchYouTubeLinkDetails,
-  normalizeYouTubeVideoId,
-} from "../lib/youtube.js";
+import { isQuotaError } from "../lib/geminiAnalysis.js";
+import { runEpisodeAnalysis } from "../lib/runEpisodeAnalysis.js";
+import { normalizeYouTubeVideoId } from "../lib/youtube.js";
 
 const router = Router();
 
@@ -103,41 +94,21 @@ router.post("/analyze", async (req, res) => {
   }
 
   try {
-    const details = await fetchYouTubeLinkDetails(videoId);
-    const rawAnalysis = await analyzeYouTubeWithGemini(
-      byokKey || serverKey,
-      details,
-    );
-    const enriched = enrichEpisodeAnalysis(rawAnalysis, details);
-    const analysis = await attachTranscriptMoments(
-      byokKey || serverKey,
-      enriched,
-      details,
-    );
-    const cleanSlug = episodeSlug(analysis.seoHeadline || details.title);
-
-    let episode;
-    try {
-      episode = await saveEpisode({
-        videoId,
-        slug: cleanSlug,
-        youtubeUrl: details.youtubeUrl,
-        title: details.title,
-        channelName: details.channelName,
-        thumbnailUrl: details.thumbnailUrl,
-        analysis,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      if (!message.toLowerCase().includes("slug")) throw error;
-      episode = await saveEpisode({
-        videoId,
-        slug: `${cleanSlug}-${videoId.toLowerCase()}`,
-        youtubeUrl: details.youtubeUrl,
-        title: details.title,
-        channelName: details.channelName,
-        thumbnailUrl: details.thumbnailUrl,
-        analysis,
+    const result = await runEpisodeAnalysis(videoId, {
+      geminiApiKey: byokKey || serverKey,
+      skipRateLimit: true,
+    });
+    if (!result.ok) {
+      if (sponsoredReservation) await releaseSponsoredAnalysis(fingerprint);
+      const status =
+        result.code === "KEY_REQUIRED"
+          ? 402
+          : result.code === "GEMINI_QUOTA"
+            ? 429
+            : 502;
+      return res.status(status).json({
+        code: result.code,
+        message: result.message,
       });
     }
 
@@ -150,10 +121,10 @@ router.post("/analyze", async (req, res) => {
     });
 
     return res.json({
-      cached: false,
+      cached: result.cached,
       status: "completed",
-      slug: episode.slug,
-      episodeUrl: `/episode/${episode.slug}`,
+      slug: result.slug,
+      episodeUrl: result.episodeUrl,
     });
   } catch (error) {
     if (sponsoredReservation) await releaseSponsoredAnalysis(fingerprint);

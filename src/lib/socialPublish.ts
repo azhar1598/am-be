@@ -31,6 +31,8 @@ export async function adminPublishStatus() {
 
   return {
     adminConfigured: Boolean(env.adminSecret),
+    geminiConfigured: Boolean(env.geminiApiKey),
+    youtubeDiscoverConfigured: Boolean(env.youtubeApiKey),
     ayrshareConfigured: Boolean(env.ayrshareApiKey),
     webhookConfigured: Boolean(env.socialWebhookUrl),
     publicSiteUrl: env.publicSiteUrl,

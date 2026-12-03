@@ -8,6 +8,8 @@ export const env = {
   supabaseUrl: process.env.SUPABASE_URL || "",
   supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
+  /** YouTube Data API v3 — admin podcast discover (optional; yt-dlp fallback) */
+  youtubeApiKey: process.env.YOUTUBE_API_KEY || "",
   geminiModel: process.env.GEMINI_MODEL || "gemini-3.8-flash",
   rateLimitSecret:
     process.env.PODVERDICT_RATE_LIMIT_SECRET ||
