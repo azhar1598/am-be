@@ -1,37 +1,26 @@
 # dependencies
 node_modules/
 
-# Next.js
-.next/
-out/
-
-# build / typecheck
+# build
 dist/
-*.tsbuildinfo
-next-env.d.ts
 
-# env (keep .env.example)
+# env
 .env
 .env.*
 !.env.example
 
-# logs & debug
+# data / secrets (runtime)
+data/clip-template.json
+data/youtube-cookies.txt
+**/*cookies*.txt
+
+# logs
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
 # OS & editors
 .DS_Store
-Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
 
-# test / coverage
 coverage/
-
-# misc
-.vercel
-.turbo
