@@ -1,0 +1,10 @@
+{
+  "mixBed": true,
+  "bedTrackId": "pixabay-642498-luxury-luxury-logo",
+  "bedVolume": 0.2,
+  "aspectRatio": "reel",
+  "overlayQuote": false,
+  "burnCaptions": true,
+  "captionStyle": "bold",
+  "highlightQuoteWords": true
+}
