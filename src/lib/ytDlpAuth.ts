@@ -51,14 +51,15 @@ export function isYtDlpBotBlock(message: string): boolean {
 }
 
 export function isYtDlpRateLimited(message: string): boolean {
-  return /429|too many requests/i.test(message);
+  return /429|too many requests|rate-limited/i.test(message);
 }
+
+export const youtubeRateLimitUserMessage =
+  "YouTube rate-limited this machine (HTTP 429). Wait 10–30 minutes, avoid repeated previews, run `brew upgrade yt-dlp`, then try again.";
 
 export function friendlyYtDlpError(error: Error): Error {
   if (isYtDlpRateLimited(error.message)) {
-    return new Error(
-      "YouTube rate-limited this machine (HTTP 429). Wait 10–30 minutes, avoid repeated previews, run `brew upgrade yt-dlp`, then try again.",
-    );
+    return new Error(youtubeRateLimitUserMessage);
   }
   if (!isYtDlpBotBlock(error.message)) return error;
   return new Error(

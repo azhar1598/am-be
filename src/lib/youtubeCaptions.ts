@@ -1,6 +1,17 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { fetchTranscript } from "youtube-transcript";
 
 import { canonicalYouTubeUrl } from "./youtube.js";
+import {
+  friendlyYtDlpError,
+  isYtDlpRateLimited,
+  youtubeRateLimitUserMessage,
+  ytDlpAuthArgs,
+} from "./ytDlpAuth.js";
 
 export type TranscriptCue = {
   timestampSeconds: number;
@@ -132,6 +143,184 @@ export type CaptionFetchResult = {
   error: string;
 };
 
+function resolveYtDlp(): string {
+  return process.env.PODVERDICT_YT_DLP?.trim() || "yt-dlp";
+}
+
+function ytDlpFailureMessage(stderr: string, exitCode: number | null): Error {
+  const errorLine = stderr.match(/^ERROR:\s*(.+)$/m)?.[1]?.trim();
+  const compact =
+    errorLine ||
+    stderr
+      .split("\n")
+      .map((line) => line.trim())
+      .find(
+        (line) =>
+          line.length > 0 &&
+          !line.startsWith("Usage:") &&
+          !line.startsWith("yt-dlp [") &&
+          !line.startsWith("Options:"),
+      ) ||
+    `yt-dlp exited ${exitCode ?? "unknown"}`;
+  return friendlyYtDlpError(new Error(compact));
+}
+
+function runYtDlp(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(resolveYtDlp(), args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (err) => reject(err));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(ytDlpFailureMessage(stderr, code));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function parseVttTranscript(raw: string): TranscriptCue[] {
+  const cues: TranscriptCue[] = [];
+  const blocks = raw.replace(/\r/g, "").split(/\n\n+/);
+  const timePattern =
+    /^(?<h>\d{1,2}):(?<m>\d{2}):(?<s>\d{2})[.,](?<ms>\d{3})\s*-->\s*(?<h2>\d{1,2}):(?<m2>\d{2}):(?<s2>\d{2})[.,](?<ms2>\d{3})/;
+  const timePatternShort =
+    /^(?<m>\d{1,2}):(?<s>\d{2})[.,](?<ms>\d{3})\s*-->\s*(?<m2>\d{1,2}):(?<s2>\d{2})[.,](?<ms2>\d{3})/;
+
+  const toSeconds = (h: number, m: number, s: number, ms: number) =>
+    h * 3600 + m * 60 + s + ms / 1000;
+
+  for (const block of blocks) {
+    const lines = block.split("\n").map((line) => line.trim());
+    const timeLine = lines.find((line) => line.includes("-->"));
+    if (!timeLine) continue;
+    let startSec = 0;
+    const longMatch = timePattern.exec(timeLine);
+    if (longMatch?.groups) {
+      startSec = toSeconds(
+        Number(longMatch.groups.h),
+        Number(longMatch.groups.m),
+        Number(longMatch.groups.s),
+        Number(longMatch.groups.ms),
+      );
+    } else {
+      const shortMatch = timePatternShort.exec(timeLine);
+      if (!shortMatch?.groups) continue;
+      startSec = toSeconds(
+        0,
+        Number(shortMatch.groups.m),
+        Number(shortMatch.groups.s),
+        Number(shortMatch.groups.ms),
+      );
+    }
+    const text = lines
+      .filter((line) => line && !line.includes("-->") && !/^\d+$/.test(line))
+      .join(" ")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text) continue;
+    cues.push({
+      timestampSeconds: Math.floor(startSec),
+      text,
+    });
+  }
+  return cues;
+}
+
+function parseSubtitleFile(
+  fileName: string,
+  raw: string,
+): TranscriptCue[] | null {
+  const lower = fileName.toLowerCase();
+  try {
+    if (lower.endsWith(".json3")) return parseJson3Transcript(raw);
+    if (lower.endsWith(".srv3") || lower.endsWith(".xml")) {
+      return parseSrv3Transcript(raw);
+    }
+    if (lower.endsWith(".vtt")) return parseVttTranscript(raw);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function fetchViaYtDlpSubtitles(
+  videoId: string,
+  prefer: string[],
+): Promise<CaptionFetchResult | null> {
+  const url = canonicalYouTubeUrl(videoId);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pv-subs-"));
+  const subLangs = prefer.length
+    ? [...new Set([...prefer, "en", "en-US", "en-GB"])].join(",")
+    : "en.*,en";
+  const outTemplate = path.join(tmpDir, videoId);
+
+  const ytDlpArgs = [
+    "--skip-download",
+    "--write-auto-subs",
+    "--write-subs",
+    "--sub-langs",
+    subLangs,
+    "--sub-format",
+    "json3/srv3/vtt/best",
+    "-o",
+    outTemplate,
+    ...ytDlpAuthArgs(),
+    url,
+  ];
+
+  try {
+    await runYtDlp(ytDlpArgs);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: message };
+  }
+
+  try {
+    const files = await fs.readdir(tmpDir);
+    const subFiles = files
+      .filter(
+        (name) =>
+          name.includes(videoId) &&
+          /\.(?:json3|srv3|vtt)$/i.test(name),
+      )
+      .sort((a, b) => {
+        const score = (name: string) => {
+          if (/\.en(?:-[A-Za-z]+)?\.(?:json3|srv3|vtt)$/i.test(name)) return 0;
+          if (/\.en[.-]/i.test(name)) return 1;
+          return 2;
+        };
+        return score(a) - score(b);
+      });
+    for (const fileName of subFiles) {
+      const raw = await fs.readFile(path.join(tmpDir, fileName), "utf8");
+      const cues = parseSubtitleFile(fileName, raw);
+      if (!cues || cues.length < 3) continue;
+      const langMatch = fileName.match(
+        /\.([a-z]{2}(?:-[A-Za-z]+)?)\.(?:json3|srv3|vtt)$/i,
+      );
+      return {
+        cues,
+        languageCode: langMatch?.[1] ?? "en",
+      };
+    }
+    return {
+      ok: false,
+      error:
+        "No subtitle file from yt-dlp. The video may have no captions, or YouTube blocked the server.",
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function fetchViaTranscriptLibrary(
   videoId: string,
   languages: string[],
@@ -181,6 +370,24 @@ async function fetchViaTranscriptLibrary(
   return { ok: false, error: lastError || "Couldn't load a transcript for this video." };
 }
 
+function transcriptGiveUpEarly(reason: string): { error: string } | null {
+  if (isYtDlpRateLimited(reason)) {
+    return { error: youtubeRateLimitUserMessage };
+  }
+  if (/blocked|bot check|cookies/i.test(reason)) {
+    return { error: reason };
+  }
+  return null;
+}
+
+function joinTranscriptErrors(primary: string, secondary: string): string {
+  if (isYtDlpRateLimited(primary) || isYtDlpRateLimited(secondary)) {
+    return youtubeRateLimitUserMessage;
+  }
+  if (primary.trim() === secondary.trim()) return primary;
+  return `${primary} ${secondary}`;
+}
+
 export async function fetchYouTubeCaptionTranscript(
   videoId: string,
   options?: { languages?: string[] },
@@ -193,18 +400,40 @@ export async function fetchYouTubeCaptionTranscript(
   if (viaLib && "cues" in viaLib) {
     return viaLib;
   }
-  if (viaLib && "error" in viaLib) {
-    return { error: viaLib.error };
+  const libError =
+    viaLib && "error" in viaLib ? viaLib.error : "Transcript library failed.";
+  const libGiveUp = transcriptGiveUpEarly(libError);
+  if (libGiveUp) return libGiveUp;
+
+  const viaDlpEarly = await fetchViaYtDlpSubtitles(videoId, prefer);
+  if (viaDlpEarly && "cues" in viaDlpEarly) {
+    return viaDlpEarly;
   }
+  const dlpEarlyError =
+    viaDlpEarly && "error" in viaDlpEarly
+      ? viaDlpEarly.error
+      : "yt-dlp subtitle fetch failed.";
+  const dlpGiveUp = transcriptGiveUpEarly(dlpEarlyError);
+  if (dlpGiveUp) return dlpGiveUp;
 
   const html = await fetchWatchHtml(videoId);
   if (!html) {
-    return { error: "Could not load YouTube page." };
+    return {
+      error: joinTranscriptErrors(
+        "Could not load YouTube page.",
+        dlpEarlyError,
+      ),
+    };
   }
   const tracks = extractCaptionTracks(html);
   const track = pickCaptionTrack(tracks, prefer);
   if (!track) {
-    return { error: "No transcript available for this video." };
+    return {
+      error: joinTranscriptErrors(
+        `No transcript available (${libError}).`,
+        dlpEarlyError,
+      ),
+    };
   }
 
   const captionUrl = new URL(track.baseUrl);
@@ -219,7 +448,15 @@ export async function fetchYouTubeCaptionTranscript(
     signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
-    return { error: `Transcript download failed (${response.status}).` };
+    if (response.status === 429) {
+      return { error: youtubeRateLimitUserMessage };
+    }
+    return {
+      error: joinTranscriptErrors(
+        `Transcript download failed (${response.status}).`,
+        dlpEarlyError,
+      ),
+    };
   }
   const raw = await response.text();
 
@@ -231,8 +468,7 @@ export async function fetchYouTubeCaptionTranscript(
   }
   if (cues.length === 0) {
     return {
-      error:
-        "Transcript came back empty. Try again in a moment.",
+      error: joinTranscriptErrors("Transcript came back empty.", dlpEarlyError),
     };
   }
   return { cues, languageCode: track.languageCode };

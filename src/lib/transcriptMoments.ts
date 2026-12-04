@@ -108,10 +108,7 @@ export async function extractTranscriptMoments(
   apiKey: string,
   details: YouTubeLinkDetails,
 ): Promise<TranscriptMoments | null> {
-  if (!details.hasCaptions) {
-    return { source: "unavailable", unavailableReason: "no_captions_on_video" };
-  }
-
+  // Metadata scrape often misses auto-generated subs; always try to download.
   const langs = [...(details.captionLanguages ?? [])];
   const transcript = await fetchYouTubeCaptionTranscript(details.videoId, {
     languages: langs.length > 0 ? langs : undefined,
@@ -207,7 +204,7 @@ export function transcriptMomentsUserMessage(
     no_captions_on_video: "This video doesn't have a transcript we can use.",
     captions_not_downloaded:
       moments.unavailableDetail ??
-      "Couldn't read the transcript for this video. Try again in a moment.",
+      "Couldn't download the transcript. Install yt-dlp and set PODVERDICT_YT_DLP_COOKIES_FROM_BROWSER=chrome in backend/.env if YouTube blocks the server.",
     extraction_empty: "Gemini returned no moments.",
     extraction_parse_failed: "Could not parse the moments response.",
     no_verified_quotes: "No quotes matched closely enough to show.",

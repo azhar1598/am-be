@@ -22,6 +22,7 @@ type EpisodeRow = {
   analysis_json: unknown;
   checks_count: number;
   created_at: string;
+  archived_at?: string | null;
 };
 
 function podVerdictDatabase(): SupabaseClient | null {
@@ -58,6 +59,17 @@ function rowToEpisode(row: EpisodeRow): EpisodeRecord | null {
 
 function sampleByVideoId(videoId: string): EpisodeRecord | null {
   return SAMPLE_EPISODES.find((episode) => episode.videoId === videoId) ?? null;
+}
+
+function resolvedArchivedAt(
+  row: { archived_at?: string | null },
+  analysis: EpisodeAnalysis,
+): string | null {
+  return row.archived_at ?? analysis.adminArchivedAt ?? null;
+}
+
+function isArchivedRow(row: EpisodeRow, analysis: EpisodeAnalysis): boolean {
+  return Boolean(resolvedArchivedAt(row, analysis));
 }
 
 export async function getEpisodeByVideoId(
@@ -98,13 +110,27 @@ export async function listTrendingEpisodes(
 ): Promise<EpisodeRecord[]> {
   const database = podVerdictDatabase();
   if (!database) return SAMPLE_EPISODES.slice(0, limit);
-  const { data } = await database
+  let { data, error } = await database
     .from("podverdict_episode_analyses")
     .select("*")
+    .is("archived_at", null)
     .order("checks_count", { ascending: false })
-    .limit(limit);
+    .limit(Math.min(limit * 4, 80));
+  if (error?.message?.includes("archived_at")) {
+    const fallback = await database
+      .from("podverdict_episode_analyses")
+      .select("*")
+      .order("checks_count", { ascending: false })
+      .limit(Math.min(limit * 4, 80));
+    data = fallback.data;
+  }
   const persisted = ((data ?? []) as EpisodeRow[])
-    .map(rowToEpisode)
+    .map((row) => {
+      const episode = rowToEpisode(row);
+      if (!episode) return null;
+      if (isArchivedRow(row, episode.analysis)) return null;
+      return episode;
+    })
     .filter((episode): episode is EpisodeRecord => episode != null);
   const persistedIds = new Set(persisted.map((episode) => episode.videoId));
   return [
@@ -160,6 +186,8 @@ export async function releaseSponsoredAnalysis(
     .eq("usage_date", new Date().toISOString().slice(0, 10));
 }
 
+export type AdminEpisodeFilter = "active" | "archived" | "all";
+
 export type AdminEpisodeSummary = {
   slug: string;
   title: string;
@@ -169,6 +197,7 @@ export type AdminEpisodeSummary = {
   signalToNoiseScore: number;
   checksCount: number;
   createdAt: string;
+  archivedAt: string | null;
 };
 
 export type SocialPostLog = {
@@ -195,29 +224,23 @@ type SocialPostRow = {
   created_at: string;
 };
 
-export async function listAdminEpisodes(
-  limit = 100,
-): Promise<AdminEpisodeSummary[]> {
-  const database = podVerdictDatabase();
-  if (!database) return [];
-  const { data, error } = await database
-    .from("podverdict_episode_analyses")
-    .select(
-      "slug, title, channel_name, thumbnail_url, credibility_score, signal_to_noise_score, checks_count, created_at",
-    )
-    .order("created_at", { ascending: false })
-    .limit(Math.min(limit, 200));
-  if (error || !data) return [];
-  return (data as {
-    slug: string;
-    title: string;
-    channel_name: string;
-    thumbnail_url: string;
-    credibility_score: number;
-    signal_to_noise_score: number;
-    checks_count: number;
-    created_at: string;
-  }[]).map((row) => ({
+type AdminListRow = {
+  slug: string;
+  title: string;
+  channel_name: string;
+  thumbnail_url: string;
+  credibility_score: number;
+  signal_to_noise_score: number;
+  checks_count: number;
+  created_at: string;
+  archived_at?: string | null;
+  analysis_json: unknown;
+};
+
+function mapAdminEpisodeRow(row: AdminListRow): AdminEpisodeSummary | null {
+  const parsed = episodeAnalysisSchema.safeParse(row.analysis_json);
+  if (!parsed.success) return null;
+  return {
     slug: row.slug,
     title: row.title,
     channelName: row.channel_name,
@@ -226,7 +249,156 @@ export async function listAdminEpisodes(
     signalToNoiseScore: row.signal_to_noise_score,
     checksCount: row.checks_count,
     createdAt: row.created_at,
-  }));
+    archivedAt: resolvedArchivedAt(row, parsed.data),
+  };
+}
+
+export async function listAdminEpisodes(
+  limit = 100,
+  filter: AdminEpisodeFilter = "active",
+): Promise<AdminEpisodeSummary[]> {
+  const database = podVerdictDatabase();
+  if (!database) return [];
+  const cap = Math.min(limit, 200);
+  const selectWithArchive =
+    "slug, title, channel_name, thumbnail_url, credibility_score, signal_to_noise_score, checks_count, created_at, archived_at, analysis_json";
+  const selectCore =
+    "slug, title, channel_name, thumbnail_url, credibility_score, signal_to_noise_score, checks_count, created_at, analysis_json";
+
+  let { data, error } = await database
+    .from("podverdict_episode_analyses")
+    .select(selectWithArchive)
+    .order("created_at", { ascending: false })
+    .limit(cap);
+
+  if (error?.message?.includes("archived_at")) {
+    const fallback = await database
+      .from("podverdict_episode_analyses")
+      .select(selectCore)
+      .order("created_at", { ascending: false })
+      .limit(cap);
+    data = fallback.data as typeof data;
+    error = fallback.error;
+  }
+
+  if (error || !data) return [];
+
+  const mapped = (data as AdminListRow[])
+    .map(mapAdminEpisodeRow)
+    .filter((row): row is AdminEpisodeSummary => row != null);
+
+  return mapped.filter((ep) => {
+    if (filter === "active") return !ep.archivedAt;
+    if (filter === "archived") return Boolean(ep.archivedAt);
+    return true;
+  });
+}
+
+export async function archiveEpisodeBySlug(
+  slug: string,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (SAMPLE_EPISODES.some((episode) => episode.slug === slug)) {
+    return { ok: false, message: "Sample episodes cannot be archived." };
+  }
+  const database = podVerdictDatabase();
+  if (!database) {
+    return { ok: false, message: "Database is not configured." };
+  }
+  const existing = await getEpisodeBySlug(slug);
+  if (!existing) {
+    return { ok: false, message: "Scorecard not found." };
+  }
+  if (existing.analysis.adminArchivedAt) {
+    return { ok: true };
+  }
+
+  const now = new Date().toISOString();
+  const colUpdate = await database
+    .from("podverdict_episode_analyses")
+    .update({ archived_at: now, updated_at: now })
+    .eq("slug", slug)
+    .select("slug")
+    .maybeSingle();
+
+  if (!colUpdate.error && colUpdate.data?.slug) {
+    return { ok: true };
+  }
+
+  const analysis = episodeAnalysisSchema.parse({
+    ...existing.analysis,
+    adminArchivedAt: now,
+  });
+  const jsonUpdate = await database
+    .from("podverdict_episode_analyses")
+    .update({ analysis_json: analysis, updated_at: now })
+    .eq("slug", slug)
+    .select("slug")
+    .maybeSingle();
+
+  if (jsonUpdate.error || !jsonUpdate.data?.slug) {
+    const detail = jsonUpdate.error?.message ?? colUpdate.error?.message;
+    console.warn("[podverdict] archive failed:", detail);
+    return {
+      ok: false,
+      message: detail ?? "Could not archive this scorecard.",
+    };
+  }
+  return { ok: true };
+}
+
+export async function restoreEpisodeBySlug(
+  slug: string,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (SAMPLE_EPISODES.some((episode) => episode.slug === slug)) {
+    return { ok: false, message: "Sample episodes cannot be restored." };
+  }
+  const database = podVerdictDatabase();
+  if (!database) {
+    return { ok: false, message: "Database is not configured." };
+  }
+  const existing = await getEpisodeBySlug(slug);
+  if (!existing) {
+    return { ok: false, message: "Scorecard not found." };
+  }
+
+  const now = new Date().toISOString();
+  const colUpdate = await database
+    .from("podverdict_episode_analyses")
+    .update({ archived_at: null, updated_at: now })
+    .eq("slug", slug)
+    .select("slug")
+    .maybeSingle();
+
+  const { adminArchivedAt: _removed, ...rest } = existing.analysis;
+  const analysis = episodeAnalysisSchema.parse(rest);
+  const jsonUpdate = await database
+    .from("podverdict_episode_analyses")
+    .update({ analysis_json: analysis, updated_at: now })
+    .eq("slug", slug)
+    .select("slug")
+    .maybeSingle();
+
+  if (jsonUpdate.error || !jsonUpdate.data?.slug) {
+    const detail = jsonUpdate.error?.message ?? colUpdate.error?.message;
+    return {
+      ok: false,
+      message: detail ?? "Could not restore this scorecard.",
+    };
+  }
+  return { ok: true };
+}
+
+export async function deleteEpisodeBySlug(slug: string): Promise<boolean> {
+  if (SAMPLE_EPISODES.some((episode) => episode.slug === slug)) return false;
+  const database = podVerdictDatabase();
+  if (!database) return false;
+  const { data, error } = await database
+    .from("podverdict_episode_analyses")
+    .delete()
+    .eq("slug", slug)
+    .select("slug")
+    .maybeSingle();
+  return !error && Boolean(data?.slug);
 }
 
 export async function listSocialPosts(input: {

@@ -9,7 +9,10 @@ import { requireAdmin } from "../lib/adminAuth.js";
 import { AUTO_SOCIAL_PLATFORMS } from "../lib/socialCopy.js";
 import {
   getEpisodeBySlug,
+  archiveEpisodeBySlug,
+  deleteEpisodeBySlug,
   listAdminEpisodes,
+  restoreEpisodeBySlug,
   listSocialPosts,
   recordSocialPost,
 } from "../lib/db.js";
@@ -174,8 +177,47 @@ router.post("/scheduled/:id/cancel", async (req, res) => {
 
 router.get("/episodes", async (req, res) => {
   const limit = Number(req.query.limit) || 100;
-  const episodes = await listAdminEpisodes(limit);
+  const filterRaw = String(req.query.filter || "all");
+  const filter =
+    filterRaw === "archived" || filterRaw === "active" || filterRaw === "all"
+      ? filterRaw
+      : "all";
+  const episodes = await listAdminEpisodes(limit, filter);
   return res.json({ episodes });
+});
+
+router.post("/episodes/:slug/archive", async (req, res) => {
+  const result = await archiveEpisodeBySlug(req.params.slug);
+  if (!result.ok) {
+    return res.status(404).json({ message: result.message });
+  }
+  return res.json({ ok: true, message: "Scorecard archived (hidden from trending)." });
+});
+
+router.post("/episodes/:slug/restore", async (req, res) => {
+  const result = await restoreEpisodeBySlug(req.params.slug);
+  if (!result.ok) {
+    return res.status(404).json({ message: result.message });
+  }
+  return res.json({ ok: true, message: "Scorecard restored to active." });
+});
+
+router.delete("/episodes/:slug", async (req, res) => {
+  const confirm =
+    typeof req.body?.confirm === "string" ? req.body.confirm.trim() : "";
+  if (confirm !== "DELETE") {
+    return res.status(400).json({
+      message: 'Send JSON body { "confirm": "DELETE" } to permanently delete.',
+    });
+  }
+  const ok = await deleteEpisodeBySlug(req.params.slug);
+  if (!ok) {
+    return res.status(404).json({ message: "Scorecard not found or could not delete." });
+  }
+  return res.json({
+    ok: true,
+    message: "Scorecard permanently deleted from the database.",
+  });
 });
 
 router.get("/discover/podcasters", (_req, res) => {
